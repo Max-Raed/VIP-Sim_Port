@@ -66,6 +66,7 @@ __all__ = [
 # Re-exported from vipsim.gpu on first access (PEP 562): torch is optional and
 # slow to import. Not in __all__, so `from vipsim import *` never needs torch.
 _GPU_EXPORTS = ("VipSimGPU", "VisualImpairmentWrapper")
+_SUBMODULE_EXPORTS = ("eyemodel",)
 
 
 def __getattr__(name):
@@ -77,8 +78,12 @@ def __getattr__(name):
                 f"vipsim.{name} needs PyTorch: pip install 'vipsim[gpu]' ({e})"
             ) from e
         return getattr(gpu, name)
+    if name in _SUBMODULE_EXPORTS:
+        from importlib import import_module
+
+        return import_module(f".{name}", __name__)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__():
-    return sorted(list(globals()) + list(_GPU_EXPORTS))
+    return sorted(list(globals()) + list(_GPU_EXPORTS) + list(_SUBMODULE_EXPORTS))

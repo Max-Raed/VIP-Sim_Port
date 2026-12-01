@@ -282,6 +282,14 @@ python validation_scripts/validate_gpu_vs_numpy.py   # GPU vs NumPy on the 2048x
 
 The GPU tests run on CUDA when it is available, else on CPU torch, and are skipped without torch.
 
+### Optional `eyemodel` optical calibration & prosthetic bridge
+
+`vipsim.eyemodel` connects VipSim's screen-space filters to [`tlangerak/eyemodel`](https://github.com/tlangerak/eyemodel) without adding any core dependencies (`import vipsim` and `import vipsim.eyemodel` still require only NumPy and Pillow):
+
+- **Refractive blur calibration (`blur_severity_from_diopters`, `apply_calibrated_blur`):** maps spherical defocus (diopters) and pupil diameter (mm) at a camera/display horizontal FOV onto `apply_blur` severity (`mode="paraxial"` uses the Smith 1982 geometric blur disc in pure NumPy; `mode="wave"` queries `eyemodel`'s Fraunhofer wave-optics PSF when installed).
+- **Anatomical locus routing (`split_preset_by_locus`):** partitions presets into pre-chiasmal optical/retinal stages vs cortical/post-retinal screen filters so hybrid pipelines do not double-count blur or cataract tinting.
+- **Retinal/V1 prosthetic phosphene percepts (`render_prosthetic_percept`):** projects an image onto an `eyemodel` display mesh, runs `ImpairmentFilter` + `RGCLayer` + `ProstheticEncoder` (`epiretinal`, `subretinal`, or `cortical_v1`), and chains optional VipSim cortical post-filters (`noise`, `flickering_stars`, `teichopsia`, `bcg`). To enable live `eyemodel` calls from a source checkout, install `python -m pip install -r requirements-eyemodel.txt`.
+
 ### Releasing to PyPI
 
 The distribution name is `vipsim`; the version lives in `vipsim/__init__.py` (`__version__`), which the build reads.
