@@ -1,0 +1,3 @@
+# Optional biophysical optics, retinal impairment, and prosthetic phosphene backend.
+# Upstream: https://github.com/tlangerak/eyemodel (MIT License, Copyright (c) 2026 Thomas Langerak).
+vision @ git+https://github.com/tlangerak/eyemodel.git@045eacba79c40ef5a96a550695fe61c30f2c2fe5
