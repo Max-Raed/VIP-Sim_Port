@@ -40,7 +40,14 @@ from typing import Any, Literal
 import numpy as np
 from PIL import Image
 
-from .filters import _FILTER_DISPATCH, PRESETS, _srgb_to_linear, _to_uint8, apply_blur
+from .filters import (
+    _FILTER_DISPATCH,
+    PRESETS,
+    _srgb_to_linear,
+    _to_uint8,
+    apply_blur,
+    apply_cataracts,
+)
 
 _OPTICAL_RETINAL_FILTERS: frozenset[str] = frozenset(
     {
@@ -240,6 +247,83 @@ def apply_calibrated_blur(
     return apply_blur(img, severity=sev)
 
 
+def straylight_parameter_from_age_and_locs(
+    age_years: float = 32.0,
+    locs_iii_grade: float = 1.0,
+    *,
+    pigmentation: float = 0.5,
+    mode: Literal["analytic", "eyemodel"] = "analytic",
+) -> float:
+    """CIE 135/1 intraocular straylight parameter ``s`` (``deg^2 / sr``).
+
+    Follows Vos & van den Berg (1999) and van den Berg et al. (2007).
+    ``mode="analytic"`` evaluates the CIE equation in plain Python/NumPy without
+    importing ``eyemodel``; ``mode="eyemodel"`` queries
+    ``vision.empirical.cie_straylight_parameter``.
+    """
+    age = float(age_years)
+    locs = float(locs_iii_grade)
+    pig = float(pigmentation)
+    if not math.isfinite(age) or age < 5.0 or age > 110.0:
+        raise ValueError(f"age_years must lie in [5, 110], got {age_years}")
+    if not math.isfinite(locs) or locs < 0.0 or locs > 7.0:
+        raise ValueError(f"locs_iii_grade must lie in [0, 7], got {locs_iii_grade}")
+    if not math.isfinite(pig) or not 0.0 <= pig <= 1.0:
+        raise ValueError(f"pigmentation must lie in [0, 1], got {pigmentation}")
+
+    if mode == "analytic":
+        log10_s = (
+            0.90
+            + math.log10(1.0 + (age / 65.0) ** 4)
+            + 0.18 * max(locs - 1.0, 0.0)
+            + 0.04 * (0.5 - pig)
+        )
+        return float(10.0**log10_s)
+    if mode == "eyemodel":
+        emp = _import_eyemodel_module("vision.empirical")
+        return float(
+            emp.cie_straylight_parameter(
+                age_years=age, locs_iii_grade=locs, pigmentation=pig
+            )
+        )
+    raise ValueError(f"mode must be 'analytic' or 'eyemodel', got {mode!r}")
+
+
+def cataract_severity_from_age_and_locs(
+    age_years: float = 32.0,
+    locs_iii_grade: float = 1.0,
+    *,
+    pigmentation: float = 0.5,
+    mode: Literal["analytic", "eyemodel"] = "analytic",
+) -> float:
+    """Map CIE 135/1 age & LOCS-III cataract grade to ``severity`` in ``[0, 1]``."""
+    s_val = straylight_parameter_from_age_and_locs(
+        age_years=age_years,
+        locs_iii_grade=locs_iii_grade,
+        pigmentation=pigmentation,
+        mode=mode,
+    )
+    return float(np.clip((math.log10(max(s_val, 1e-6)) - 0.92) / 1.05, 0.0, 1.0))
+
+
+def apply_calibrated_cataracts(
+    img: Image.Image,
+    *,
+    age_years: float = 32.0,
+    locs_iii_grade: float = 1.0,
+    pigmentation: float = 0.5,
+    mode: Literal["analytic", "eyemodel"] = "analytic",
+) -> Image.Image:
+    """Apply ``vipsim.apply_cataracts`` with severity calibrated from age and LOCS-III."""
+    sev = cataract_severity_from_age_and_locs(
+        age_years=age_years,
+        locs_iii_grade=locs_iii_grade,
+        pigmentation=pigmentation,
+        mode=mode,
+    )
+    return apply_cataracts(img, severity=sev)
+
+
 def _build_display_scene(
     rgb_img: Image.Image,
     *,
@@ -254,8 +338,8 @@ def _build_display_scene(
 
     w0, h0 = rgb_img.size
     scale = min(1.0, float(max_grid) / float(max(w0, h0, 1)))
-    gw = max(2, int(round(w0 * scale)))
-    gh = max(2, int(round(h0 * scale)))
+    gw = max(2, round(w0 * scale))
+    gh = max(2, round(h0 * scale))
     small = rgb_img.convert("RGB").resize((gw, gh), Image.Resampling.BILINEAR)
     srgb = np.asarray(small, dtype=np.float64) / 255.0
     lin = np.clip(_srgb_to_linear(srgb), 0.0, 1.0)  # (gh, gw, 3)
@@ -312,6 +396,75 @@ def _build_display_scene(
     )
 
 
+def _build_impairment_and_prosthesis(
+    *,
+    lv_mod: Any,
+    implant_type: Literal["epiretinal", "subretinal", "cortical_v1"],
+    grid_shape: tuple[int, int],
+    fov_deg: float,
+    cataract_severity: float,
+    age_years: float | None,
+    locs_iii_grade: float | None,
+    scotoma_mode: Literal["none", "central", "tunnel", "arcuate"],
+    scotoma_radius_deg: float,
+    rgc_dropout_fraction: float,
+    prl_offset_deg: tuple[float, float],
+    microperimetry_xy_deg: np.ndarray | None,
+    microperimetry_db: np.ndarray | None,
+    normal_sensitivity_db: float,
+    electrode_xy_deg: np.ndarray | None,
+    thresholds_uA: np.ndarray | None,
+    max_current_uA: float,
+    crosstalk_decay_deg: float,
+    crosstalk_matrix: np.ndarray | None,
+    fading_tau_s: float,
+    persistence_tau_s: float,
+    recovery_tau_s: float,
+    fading_strength: float,
+    device: str,
+    seed: int,
+) -> tuple[Any, Any]:
+    """Construct ``ImpairmentFilter`` and ``ProstheticEncoder`` with Tier-P1..P3 clinical args."""
+    eff_cataract = float(cataract_severity)
+    if age_years is not None or locs_iii_grade is not None:
+        base_cfg = lv_mod.VisualImpairmentConfig.from_age_and_locs(
+            age_years=32.0 if age_years is None else float(age_years),
+            locs_iii_grade=1.0 if locs_iii_grade is None else float(locs_iii_grade),
+        )
+        eff_cataract = max(eff_cataract, float(base_cfg.cataract_severity))
+
+    imp_cfg = lv_mod.VisualImpairmentConfig(
+        cataract_severity=eff_cataract,
+        scotoma_mode=scotoma_mode,
+        scotoma_radius_deg=float(scotoma_radius_deg),
+        rgc_dropout_fraction=float(rgc_dropout_fraction),
+        prl_offset_deg=(float(prl_offset_deg[0]), float(prl_offset_deg[1])),
+        microperimetry_xy_deg=microperimetry_xy_deg,
+        microperimetry_db=microperimetry_db,
+        normal_sensitivity_db=float(normal_sensitivity_db),
+        seed=int(seed),
+    )
+    impairment = lv_mod.ImpairmentFilter(imp_cfg)
+
+    pros_cfg = lv_mod.ProstheticConfig(
+        implant_type=implant_type,
+        grid_shape=grid_shape,
+        fov_deg=float(fov_deg),
+        output_resolution=128,
+        electrode_xy_deg=electrode_xy_deg,
+        thresholds_uA=thresholds_uA,
+        max_current_uA=float(max_current_uA),
+        crosstalk_decay_deg=float(crosstalk_decay_deg),
+        crosstalk_matrix=crosstalk_matrix,
+        fading_tau_s=float(fading_tau_s),
+        persistence_tau_s=float(persistence_tau_s),
+        recovery_tau_s=float(recovery_tau_s),
+        fading_strength=float(fading_strength),
+    )
+    prosthesis = lv_mod.ProstheticEncoder(pros_cfg, device=device)
+    return impairment, prosthesis
+
+
 def render_prosthetic_percept(
     img: Image.Image,
     *,
@@ -319,9 +472,20 @@ def render_prosthetic_percept(
     grid_shape: tuple[int, int] = (10, 10),
     fov_deg: float = 10.0,
     cataract_severity: float = 0.0,
+    age_years: float | None = None,
+    locs_iii_grade: float | None = None,
     scotoma_mode: Literal["none", "central", "tunnel", "arcuate"] = "none",
     scotoma_radius_deg: float = 3.0,
     rgc_dropout_fraction: float = 0.0,
+    prl_offset_deg: tuple[float, float] = (0.0, 0.0),
+    microperimetry_xy_deg: np.ndarray | None = None,
+    microperimetry_db: np.ndarray | None = None,
+    normal_sensitivity_db: float = 30.0,
+    electrode_xy_deg: np.ndarray | None = None,
+    thresholds_uA: np.ndarray | None = None,
+    max_current_uA: float = 500.0,
+    crosstalk_decay_deg: float = 0.0,
+    crosstalk_matrix: np.ndarray | None = None,
     cortical_filters: Sequence[FilterStep] = (),
     distance_mm: float = 1000.0,
     display_luminance_cd_m2: float = 120.0,
@@ -330,6 +494,10 @@ def render_prosthetic_percept(
     seed: int = 0,
 ) -> Image.Image:
     """Simulate an ``eyemodel`` retinal/V1 prosthetic percept + ``vipsim`` cortical filters.
+
+    Supports CIE 135/1 age/LOCS-III cataract straylight, MAIA/MP-3 microperimetry
+    sensitivity maps, eccentric PRL fixation offsets, per-electrode thresholds,
+    and pairwise electric-field crosstalk.
 
     Returns an RGB :class:`PIL.Image.Image` of size ``output_size`` (defaults to
     ``img.size``).
@@ -370,29 +538,38 @@ def render_prosthetic_percept(
     )
     exc = res.as_torch().to(dtype=torch_mod.float32, device=device)
 
-    impairment = lv_mod.ImpairmentFilter(
-        lv_mod.VisualImpairmentConfig(
-            cataract_severity=float(cataract_severity),
-            scotoma_mode=scotoma_mode,
-            scotoma_radius_deg=float(scotoma_radius_deg),
-            rgc_dropout_fraction=float(rgc_dropout_fraction),
-            seed=int(seed),
-        )
+    impairment, prosthesis = _build_impairment_and_prosthesis(
+        lv_mod=lv_mod,
+        implant_type=implant_type,
+        grid_shape=grid_shape,
+        fov_deg=fov_deg,
+        cataract_severity=cataract_severity,
+        age_years=age_years,
+        locs_iii_grade=locs_iii_grade,
+        scotoma_mode=scotoma_mode,
+        scotoma_radius_deg=scotoma_radius_deg,
+        rgc_dropout_fraction=rgc_dropout_fraction,
+        prl_offset_deg=prl_offset_deg,
+        microperimetry_xy_deg=microperimetry_xy_deg,
+        microperimetry_db=microperimetry_db,
+        normal_sensitivity_db=normal_sensitivity_db,
+        electrode_xy_deg=electrode_xy_deg,
+        thresholds_uA=thresholds_uA,
+        max_current_uA=max_current_uA,
+        crosstalk_decay_deg=crosstalk_decay_deg,
+        crosstalk_matrix=crosstalk_matrix,
+        fading_tau_s=0.6,
+        persistence_tau_s=0.08,
+        recovery_tau_s=0.8,
+        fading_strength=0.75,
+        device=device,
+        seed=seed,
     )
     exc_imp = impairment.apply_to_excitations(exc, mosaic)
     xy, ecc, ct = rgc_mod.mosaic_positions_deg(mosaic, eye)
     rgc = rgc_mod.RGCLayer(xy, ecc, ct, max_rgc_per_pathway=256, device=device)
     rgc_out = impairment.apply_to_rgc(rgc(exc_imp), rgc)
 
-    prosthesis = lv_mod.ProstheticEncoder(
-        lv_mod.ProstheticConfig(
-            implant_type=implant_type,
-            grid_shape=grid_shape,
-            fov_deg=float(fov_deg),
-            output_resolution=128,
-        ),
-        device=device,
-    )
     if implant_type == "cortical_v1":
         cmap_mod = _import_eyemodel_module("vision.rl.cortical_map")
         cmap = cmap_mod.CorticalMap.from_rgc_layer(
@@ -412,3 +589,143 @@ def render_prosthetic_percept(
     if cortical_filters:
         out_img = apply_filter_chain(out_img, cortical_filters)
     return out_img
+
+
+def render_prosthetic_sequence(
+    frames: Sequence[Image.Image],
+    *,
+    dt_s: float = 0.05,
+    implant_type: Literal["epiretinal", "subretinal", "cortical_v1"] = "epiretinal",
+    grid_shape: tuple[int, int] = (10, 10),
+    fov_deg: float = 10.0,
+    cataract_severity: float = 0.0,
+    age_years: float | None = None,
+    locs_iii_grade: float | None = None,
+    scotoma_mode: Literal["none", "central", "tunnel", "arcuate"] = "none",
+    scotoma_radius_deg: float = 3.0,
+    rgc_dropout_fraction: float = 0.0,
+    prl_offset_deg: tuple[float, float] = (0.0, 0.0),
+    microperimetry_xy_deg: np.ndarray | None = None,
+    microperimetry_db: np.ndarray | None = None,
+    normal_sensitivity_db: float = 30.0,
+    electrode_xy_deg: np.ndarray | None = None,
+    thresholds_uA: np.ndarray | None = None,
+    max_current_uA: float = 500.0,
+    crosstalk_decay_deg: float = 0.0,
+    crosstalk_matrix: np.ndarray | None = None,
+    fading_tau_s: float = 0.6,
+    persistence_tau_s: float = 0.08,
+    recovery_tau_s: float = 0.8,
+    fading_strength: float = 0.75,
+    cortical_filters: Sequence[FilterStep] = (),
+    distance_mm: float = 1000.0,
+    display_luminance_cd_m2: float = 120.0,
+    output_size: tuple[int, int] | None = None,
+    device: str = "cpu",
+    seed: int = 0,
+) -> list[Image.Image]:
+    """Render a temporal sequence of prosthetic percepts with fading & persistence.
+
+    Invokes ``ProstheticEncoder.init_state`` and ``step_temporal`` across
+    *frames* (spaced by *dt_s* seconds), modelling transient phosphene
+    brightness persistence, continuous pulse-train desensitization/fading, and
+    recovery following stimulus offset or gaze shifts.
+    """
+    if not frames:
+        return []
+    if dt_s <= 0.0 or not math.isfinite(dt_s):
+        raise ValueError("dt_s must be finite and positive")
+    if fov_deg <= 0.0 or not math.isfinite(fov_deg):
+        raise ValueError("fov_deg must be finite and positive")
+    if distance_mm <= 0.0 or not math.isfinite(distance_mm):
+        raise ValueError("distance_mm must be finite and positive")
+    if display_luminance_cd_m2 <= 0.0 or not math.isfinite(display_luminance_cd_m2):
+        raise ValueError("display_luminance_cd_m2 must be finite and positive")
+
+    eye_mod = _import_eyemodel_module("vision.optics.eye_model")
+    mosaic_mod = _import_eyemodel_module("vision.retina.mosaic")
+    rgc_mod = _import_eyemodel_module("vision.retina.rgc")
+    render_mod = _import_eyemodel_module("vision.scene.render")
+    lv_mod = _import_eyemodel_module("vision.integrations.low_vision")
+    torch_mod = _import_eyemodel_module("torch")
+
+    accomm_d = 1000.0 / float(distance_mm)
+    eye = eye_mod.load_navarro(accommodation_D=accomm_d)
+    mosaic = mosaic_mod.generate_mosaic(eye, fov_deg=float(fov_deg), seed=int(seed))
+    xy, ecc, ct = rgc_mod.mosaic_positions_deg(mosaic, eye)
+    rgc = rgc_mod.RGCLayer(xy, ecc, ct, max_rgc_per_pathway=256, device=device)
+
+    impairment, prosthesis = _build_impairment_and_prosthesis(
+        lv_mod=lv_mod,
+        implant_type=implant_type,
+        grid_shape=grid_shape,
+        fov_deg=fov_deg,
+        cataract_severity=cataract_severity,
+        age_years=age_years,
+        locs_iii_grade=locs_iii_grade,
+        scotoma_mode=scotoma_mode,
+        scotoma_radius_deg=scotoma_radius_deg,
+        rgc_dropout_fraction=rgc_dropout_fraction,
+        prl_offset_deg=prl_offset_deg,
+        microperimetry_xy_deg=microperimetry_xy_deg,
+        microperimetry_db=microperimetry_db,
+        normal_sensitivity_db=normal_sensitivity_db,
+        electrode_xy_deg=electrode_xy_deg,
+        thresholds_uA=thresholds_uA,
+        max_current_uA=max_current_uA,
+        crosstalk_decay_deg=crosstalk_decay_deg,
+        crosstalk_matrix=crosstalk_matrix,
+        fading_tau_s=fading_tau_s,
+        persistence_tau_s=persistence_tau_s,
+        recovery_tau_s=recovery_tau_s,
+        fading_strength=fading_strength,
+        device=device,
+        seed=seed,
+    )
+
+    cmap: Any = None
+    if implant_type == "cortical_v1":
+        cmap_mod = _import_eyemodel_module("vision.rl.cortical_map")
+        cmap = cmap_mod.CorticalMap.from_rgc_layer(
+            rgc, n_angles=32, device=torch_mod.device(device)
+        )
+
+    state = prosthesis.init_state()
+    outputs: list[Image.Image] = []
+    for frame in frames:
+        scene = _build_display_scene(
+            frame,
+            fov_deg=float(fov_deg),
+            distance_mm=float(distance_mm),
+            luminance_cd_m2=float(display_luminance_cd_m2),
+        )
+        res = render_mod.render_spectral_batched(
+            eye,
+            scene,
+            mosaic,
+            n_rays_per_cone=4,
+            hero_wavelengths=4,
+            device=device,
+            seed=int(seed),
+            return_torch=True,
+        )
+        exc = res.as_torch().to(dtype=torch_mod.float32, device=device)
+        exc_imp = impairment.apply_to_excitations(exc, mosaic)
+        rgc_out = impairment.apply_to_rgc(rgc(exc_imp), rgc)
+        if implant_type == "cortical_v1":
+            pulses = prosthesis.encode_from_cortical_map(cmap(rgc.all_responses(rgc_out)), cmap)
+        else:
+            pulses = prosthesis.encode_from_rgc(rgc, rgc_out)
+
+        percept_t, state = prosthesis.step_temporal(pulses, state, dt_s=float(dt_s))
+        percept_2d = percept_t.detach().cpu().numpy()
+        gray_u8 = _to_uint8(percept_2d)
+        rgb_u8 = np.stack([gray_u8, gray_u8, gray_u8], axis=-1)
+        out_img = Image.fromarray(rgb_u8, mode="RGB")
+        target_wh = output_size if output_size is not None else frame.size
+        if out_img.size != target_wh:
+            out_img = out_img.resize(target_wh, Image.Resampling.BILINEAR)
+        if cortical_filters:
+            out_img = apply_filter_chain(out_img, cortical_filters)
+        outputs.append(out_img)
+    return outputs
