@@ -282,6 +282,14 @@ python validation_scripts/validate_gpu_vs_numpy.py   # GPU vs NumPy on the 2048x
 
 The GPU tests run on CUDA when it is available, else on CPU torch, and are skipped without torch.
 
+### Optional `eyemodel` optical calibration & prosthetic bridge
+
+`vipsim.eyemodel` connects VipSim's screen-space filters to [`tlangerak/eyemodel`](https://github.com/tlangerak/eyemodel) without adding any core dependencies (`import vipsim` and `import vipsim.eyemodel` still require only NumPy and Pillow):
+
+- **Refractive blur & CIE 135/1 cataract calibration (`blur_severity_from_diopters`, `apply_calibrated_blur`, `cataract_severity_from_age_and_locs`, `apply_calibrated_cataracts`):** maps spherical defocus (diopters) and pupil diameter (mm) at a camera/display horizontal FOV onto `apply_blur` severity (`mode="paraxial"` in pure NumPy; `mode="wave"` via `eyemodel` Fraunhofer PSF), and maps subject age and LOCS-III cataract grade via CIE 135/1 intraocular straylight onto `apply_cataracts` severity.
+- **Anatomical locus routing (`split_preset_by_locus`):** partitions presets into pre-chiasmal optical/retinal stages vs cortical/post-retinal screen filters so hybrid pipelines do not double-count blur or cataract tinting.
+- **Clinical low-vision & prosthetic phosphene percepts (`render_prosthetic_percept`, `render_prosthetic_sequence`):** projects images onto an `eyemodel` display mesh, runs `ImpairmentFilter` (supporting age/LOCS-III glare, MAIA/MP-3 microperimetry dB maps, and eccentric PRL fixation) + `RGCLayer` + `ProstheticEncoder` (`epiretinal`, `subretinal`, or `cortical_v1`, with per-electrode thresholds, crosstalk, and temporal fading/persistence via `step_temporal`), and chains optional VipSim cortical post-filters (`noise`, `flickering_stars`, `teichopsia`, `bcg`). To enable live `eyemodel` calls from a source checkout, install `python -m pip install -r requirements-eyemodel.txt`.
+
 ### Releasing to PyPI
 
 The distribution name is `vipsim`; the version lives in `vipsim/__init__.py` (`__version__`), which the build reads.

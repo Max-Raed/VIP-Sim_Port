@@ -59,4 +59,4 @@ packages = ["vipsim"]
 
 [tool.hatch.build.targets.sdist]
 # No tests, validation scripts, Unity captures, renders or abs_diff_out.
-only-include = ["vipsim", "readme.md", "LICENSE"]
+only-include = ["vipsim", "readme.md", "LICENSE", "requirements-eyemodel.txt"]
